@@ -9,7 +9,7 @@ pub struct Config {
     lazy: Option<bool>,
     /// 0.0.0.0 or 127.0.0.1 [Default: false]
     public: Option<bool>,
-    /// Set the port number
+    /// First HTTP port to try. Defaults to 57391.
     start_port: Option<u16>,
 }
 

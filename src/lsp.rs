@@ -1,21 +1,23 @@
 use rusty_live_server::{Dir, Error, File, FileSystemInterface, Signal};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs::{read_dir, File as TokioFile, ReadDir};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, CodeActionResponse, Command,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, ExecuteCommandParams, InitializeParams, InitializeResult,
-    InitializedParams, MessageType, Position, SaveOptions, ServerCapabilities,
+    InitializedParams, MessageType, Position, SaveOptions, ServerCapabilities, ShowDocumentParams,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
     TextDocumentSyncSaveOptions, Url,
 };
 
+use tower_lsp::jsonrpc::Error as LspError;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 use crate::Config;
@@ -23,6 +25,7 @@ use crate::Config;
 struct Backend {
     port: Arc<RwLock<u16>>,
     public: Arc<RwLock<bool>>,
+    supports_show_document: RwLock<bool>,
     eager: Arc<RwLock<bool>>,
     client: Client,
     threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -32,10 +35,25 @@ struct Backend {
 #[derive(Clone)]
 struct LspFileService {
     eager: bool,
-    port: Arc<Mutex<u16>>,
+    listener: watch::Sender<Option<Result<u16, String>>>,
     root: Arc<PathBuf>,
     files: Arc<Mutex<HashMap<PathBuf, String>>>,
     sig: Signal,
+}
+
+impl LspFileService {
+    async fn listening_port(&self) -> Result<u16, LspError> {
+        let mut listener = self.listener.subscribe();
+        let status = listener
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| preview_error("LiveServer stopped before opening the preview"))?;
+        status
+            .as_ref()
+            .expect("listener status is set")
+            .clone()
+            .map_err(preview_error)
+    }
 }
 
 struct LspDir {
@@ -160,40 +178,55 @@ impl LanguageServer for Backend {
         &self,
         params: ExecuteCommandParams,
     ) -> tower_lsp::jsonrpc::Result<Option<Value>> {
-        if params.command == "openProjectWeb" {
-            let mut args = params.arguments.iter();
-            if let (Some(project), Some(file)) = (
-                args.next().and_then(|arg| arg.as_str()),
-                args.next().and_then(|arg| arg.as_str()),
-            ) {
-                if let Some((_, v)) = self.workspace_folders.lock().await.get(Path::new(project)) {
-                    let file = make_file_url_path(Path::new(project), Path::new(file));
-                    if let Err(e) = webbrowser::open(&format!(
-                        "http://127.0.0.1:{}/{file}",
-                        v.port.lock().await
-                    )) {
-                        self.client
-                            .show_message(
-                                MessageType::WARNING,
-                                format!("failed to open browser {}", e.to_string()),
-                            )
-                            .await;
-                        return Err(tower_lsp::jsonrpc::Error::invalid_params(
-                            "failed to open browser",
-                        ));
-                    }
-                } else {
-                    return Err(tower_lsp::jsonrpc::Error::invalid_params(
-                        "URL argument invalid",
-                    ));
-                }
-            } else {
-                return Err(tower_lsp::jsonrpc::Error::invalid_params(
-                    "URL argument missing",
-                ));
+        if params.command != "openProjectWeb" {
+            return Err(LspError::method_not_found());
+        }
+
+        let [project, file, ..] = params.arguments.as_slice() else {
+            return Err(LspError::invalid_params("URL argument missing"));
+        };
+        let (Some(project), Some(file)) = (project.as_str(), file.as_str()) else {
+            return Err(LspError::invalid_params("URL argument missing"));
+        };
+        let project = Path::new(project);
+        let file = Path::new(file);
+        let service = self
+            .workspace_folders
+            .lock()
+            .await
+            .get(project)
+            .map(|(_, service)| service.clone())
+            .ok_or_else(|| LspError::invalid_params("URL argument invalid"))?;
+
+        let port = service.listening_port().await?;
+        if *self.supports_show_document.read().await {
+            let file = file.strip_prefix(project).unwrap_or(file);
+            let url = preview_url(port, file)?;
+            let request = ShowDocumentParams {
+                uri: url.clone(),
+                external: Some(true),
+                take_focus: None,
+                selection: None,
+            };
+            if !matches!(self.client.show_document(request).await, Ok(true)) {
+                let message =
+                    format!("Could not open the preview in the client. Open {url} manually.");
+                self.client
+                    .show_message(MessageType::WARNING, &message)
+                    .await;
+                return Err(preview_error(message));
             }
         } else {
-            return Err(tower_lsp::jsonrpc::Error::method_not_found());
+            let file = make_file_url_path(project, file);
+            if let Err(error) = webbrowser::open(&format!("http://127.0.0.1:{port}/{file}")) {
+                self.client
+                    .show_message(
+                        MessageType::WARNING,
+                        format!("failed to open browser {error}"),
+                    )
+                    .await;
+                return Err(LspError::invalid_params("failed to open browser"));
+            }
         }
         Ok(None)
     }
@@ -202,14 +235,27 @@ impl LanguageServer for Backend {
         &self,
         params: InitializeParams,
     ) -> tower_lsp::jsonrpc::Result<InitializeResult> {
-        let config: Config = params
-            .initialization_options
-            .map(serde_json::from_value)
-            .and_then(|v| v.ok())
-            .unwrap_or_default();
+        let config: Config =
+            serde_json::from_value(params.initialization_options.unwrap_or_default())
+                .unwrap_or_default();
+        let start_port = match config.start_port {
+            Some(0) => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .and_then(|listener| listener.local_addr())
+                .map_err(|error| {
+                    preview_error(format!("Could not select a preview port: {error}"))
+                })?
+                .port(),
+            Some(port) => port,
+            None => 57391,
+        };
+        *self.supports_show_document.write().await = params
+            .capabilities
+            .window
+            .and_then(|window| window.show_document)
+            .is_some_and(|show_document| show_document.support);
         {
             *self.eager.write().await = !config.lazy.unwrap_or_default();
-            *self.port.write().await = config.start_port.unwrap_or(57391);
+            *self.port.write().await = start_port;
             *self.public.write().await = config.public.unwrap_or_default();
         }
 
@@ -234,7 +280,7 @@ impl LanguageServer for Backend {
                     .to_file_path()
                     .unwrap_or_else(|_| PathBuf::from(&folder.uri.to_string()));
                 let fs = LspFileService {
-                    port: Arc::new(Mutex::new(*self.port.read().await)),
+                    listener: watch::channel(None).0,
                     sig: Signal::default(),
                     eager: *self.eager.read().await,
                     files: Default::default(),
@@ -290,7 +336,7 @@ impl LanguageServer for Backend {
         };
 
         if let Some((_, service)) = self.get_workspace_for_file(&file_path).await {
-            let port = *service.port.lock().await;
+            let port = service.listening_port().await?;
             let relative_path = file_path.strip_prefix(&*service.root).unwrap_or(&file_path);
             let action = CodeActionOrCommand::CodeAction(CodeAction {
                 title: format!("Open in Browser({})", port),
@@ -320,33 +366,18 @@ impl LanguageServer for Backend {
             .log_message(MessageType::INFO, "LiveServer Initialized!")
             .await;
         let folders = self.workspace_folders.lock().await;
-        let mut threads = vec![];
-        for (path, (name, fs)) in folders.iter() {
-            let path = path.clone();
-            let f = fs.clone();
-            let public = *self.public.read().await;
-            threads.push(tokio::spawn(async move {
-                loop {
-                    let port = *f.port.clone().lock().await;
-                    let _ = rusty_live_server::serve(
-                        path.clone(),
-                        port,
-                        public,
-                        Some(f.sig.clone()),
-                        f.clone(),
-                    )
-                    .await;
-                    *f.port.lock().await += 1;
-                }
-            }));
-            self.client
-                .log_message(
-                    MessageType::INFO,
-                    format!("Opend Workspace: {} at port {}", name, fs.port.lock().await),
-                )
-                .await;
+        let start_port = *self.port.read().await;
+        let public = *self.public.read().await;
+        let mut threads = self.threads.lock().await;
+        for (name, service) in folders.values() {
+            threads.push(tokio::spawn(serve_workspace(
+                name.clone(),
+                service.clone(),
+                start_port,
+                public,
+                self.client.clone(),
+            )));
         }
-        *self.threads.lock().await = threads;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -362,12 +393,34 @@ impl LanguageServer for Backend {
     }
 
     async fn shutdown(&self) -> tower_lsp::jsonrpc::Result<()> {
-        self.threads.lock().await.iter().for_each(|v| v.abort());
+        let folders = self.workspace_folders.lock().await;
+        let mut threads = self.threads.lock().await;
+        for thread in threads.drain(..) {
+            thread.abort();
+            let _ = thread.await;
+        }
+        for (_, service) in folders.values() {
+            service
+                .listener
+                .send_replace(Some(Err("LiveServer has stopped".into())));
+        }
         Ok(())
     }
 }
 
 impl Backend {
+    fn new(client: Client) -> Self {
+        Self {
+            client,
+            workspace_folders: Default::default(),
+            threads: Default::default(),
+            port: Default::default(),
+            public: Default::default(),
+            supports_show_document: Default::default(),
+            eager: Arc::new(RwLock::new(true)),
+        }
+    }
+
     async fn uri_to_file_path(&self, uri: &Url) -> Option<PathBuf> {
         let Ok(file_path) = uri.to_file_path() else {
             self.client
@@ -418,6 +471,73 @@ impl Backend {
         if let Some((_, fs)) = mutex.get(workspace) {
             fs.sig.send_signal(file_path.to_path_buf());
         }
+    }
+}
+
+async fn serve_workspace(
+    name: String,
+    service: LspFileService,
+    mut port: u16,
+    public: bool,
+    client: Client,
+) {
+    let host = if public { "0.0.0.0" } else { "127.0.0.1" };
+    loop {
+        let server = rusty_live_server::serve(
+            service.root.as_ref().clone(),
+            port,
+            public,
+            Some(service.sig.clone()),
+            service.clone(),
+        );
+        tokio::pin!(server);
+
+        // The pinned server binds the numeric address before yielding in accept.
+        // Recheck this when upgrading it, or switch to an explicit bind notification.
+        let result = tokio::select! {
+            biased;
+            result = &mut server => result,
+            () = std::future::ready(()) => {
+                service.listener.send_replace(Some(Ok(port)));
+                client.log_message(MessageType::INFO, format!("Opened workspace: {name} at port {port}")).await;
+                server.await
+            }
+        };
+        if let Some(next_port) = port.checked_add(1) {
+            service.listener.send_replace(None);
+            port = next_port;
+            continue;
+        }
+        let message = match result {
+            Err(Error::Io(error)) => format!("LiveServer failed on {host}:{port}: {error}"),
+            Ok(()) => format!("LiveServer stopped on {host}:{port}"),
+        };
+        service.listener.send_replace(Some(Err(message.clone())));
+        client.show_message(MessageType::ERROR, message).await;
+        return;
+    }
+}
+
+fn preview_url(port: u16, file: &Path) -> Result<Url, LspError> {
+    if file.as_os_str().is_empty()
+        || file
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(LspError::invalid_params(
+            "Expected a workspace-relative file path",
+        ));
+    }
+
+    let path = encode_url_path(file);
+    Url::parse(&format!("http://127.0.0.1:{port}/{path}"))
+        .map_err(|_| LspError::invalid_params("Invalid preview URL"))
+}
+
+fn preview_error(message: impl Into<std::borrow::Cow<'static, str>>) -> LspError {
+    LspError {
+        message: message.into(),
+        ..LspError::internal_error()
     }
 }
 
@@ -473,15 +593,7 @@ pub async fn lsp() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
-    let (client, server) = LspService::build(|client| Backend {
-        client,
-        workspace_folders: Default::default(),
-        threads: Default::default(),
-        port: Default::default(),
-        public: Default::default(),
-        eager: Arc::new(RwLock::new(true)),
-    })
-    .finish();
+    let (client, server) = LspService::new(Backend::new);
 
     Server::new(stdin, stdout, server).serve(client).await;
 }
@@ -521,6 +633,65 @@ pub fn get_byte_index_from_position(s: &str, position: Position) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn code_action_waits_for_the_port_that_was_bound() {
+        use std::future::{poll_fn, Future};
+        use std::net::TcpListener;
+        use std::task::Poll;
+        use std::time::Duration;
+
+        let (occupied, next_port) = (0..32)
+            .find_map(|_| {
+                let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let next_port = occupied.local_addr().unwrap().port().checked_add(1)?;
+                TcpListener::bind(("127.0.0.1", next_port)).ok()?;
+                Some((occupied, next_port))
+            })
+            .expect("expected two adjacent free ports for the fixture");
+        let start_port = occupied.local_addr().unwrap().port();
+        let root = std::env::current_dir().unwrap();
+        let (lsp, _socket) = LspService::new(Backend::new);
+        let backend = lsp.inner();
+        backend
+            .initialize(
+                serde_json::from_value(serde_json::json!({
+                    "capabilities": { "window": { "showDocument": { "support": true } } },
+                    "initializationOptions": { "start_port": start_port },
+                    "workspaceFolders": [{ "uri": Url::from_directory_path(&root).unwrap(), "name": "workspace" }]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let request = backend.code_action(
+            serde_json::from_value(serde_json::json!({
+                "textDocument": { "uri": Url::from_file_path(root.join("README.md")).unwrap() },
+                "range": { "start": Position::new(0, 0), "end": Position::new(0, 0) },
+                "context": { "diagnostics": [] }
+            }))
+            .unwrap(),
+        );
+        tokio::pin!(request);
+        let before_start = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+        assert!(
+            before_start.is_pending(),
+            "advertised a port before binding"
+        );
+
+        backend.initialized(InitializedParams {}).await;
+        let actions = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        backend.shutdown().await.unwrap();
+        let [CodeActionOrCommand::CodeAction(action)] = actions.as_slice() else {
+            panic!("expected one browser action");
+        };
+        assert_eq!(action.title, format!("Open in Browser({next_port})"));
+    }
 
     #[test]
     fn maps_end_of_document_after_the_last_character() {
@@ -565,28 +736,45 @@ mod tests {
 
     #[test]
     fn makes_relative_url_path_for_file_under_workspace() {
-        let root = Path::new(r"C:\Users\PC021\Desktop");
-        let file = Path::new(r"C:\Users\PC021\Desktop\index.html");
+        let root = Path::new("workspace");
+        let file = root.join("index.html");
 
-        assert_eq!(make_file_url_path(root, file), "index.html");
+        assert_eq!(make_file_url_path(root, &file), "index.html");
     }
 
     #[test]
     fn encodes_unicode_and_reserved_characters() {
-        let root = Path::new(r"C:\Users\PC021\Desktop");
-        let file = Path::new(r"C:\Users\PC021\Desktop\index_切圖_模板 #1.html");
+        let root = Path::new("workspace");
+        let file = root.join("index_切圖_模板 #1.html");
 
         assert_eq!(
-            make_file_url_path(root, file),
+            make_file_url_path(root, &file),
             "index_%E5%88%87%E5%9C%96_%E6%A8%A1%E6%9D%BF%20%231.html"
         );
     }
 
     #[test]
     fn preserves_nested_relative_path_with_forward_slashes() {
-        let root = Path::new(r"C:\Users\PC021");
-        let file = Path::new(r"C:\Users\PC021\Desktop\demo file.html");
+        let root = Path::new("workspace");
+        let file = root.join("Desktop").join("demo file.html");
 
-        assert_eq!(make_file_url_path(root, file), "Desktop/demo%20file.html");
+        assert_eq!(make_file_url_path(root, &file), "Desktop/demo%20file.html");
+    }
+
+    #[test]
+    fn preview_url_uses_the_listening_port_and_encodes_the_path() {
+        let file = Path::new("examples").join("报告 #1.html");
+
+        assert_eq!(
+            preview_url(57390, &file).unwrap().as_str(),
+            "http://127.0.0.1:57390/examples/%E6%8A%A5%E5%91%8A%20%231.html"
+        );
+    }
+
+    #[test]
+    fn preview_url_requires_a_workspace_relative_file_path() {
+        assert!(preview_url(57390, Path::new("../index.html")).is_err());
+        assert!(preview_url(57390, Path::new("/index.html")).is_err());
+        assert!(preview_url(57390, Path::new("")).is_err());
     }
 }
